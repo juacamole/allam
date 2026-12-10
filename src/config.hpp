@@ -15,6 +15,9 @@ struct Config {
     int batch = 512;
     int nice = 19;
     int stop_timeout = 120;
+    std::string slot_cache;
+    int slot_save_idle = 60;
+    int idle_unload = 0;
     std::string log;
     std::vector<std::pair<std::string, std::string>> env;
     std::vector<std::string> args;

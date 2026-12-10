@@ -28,11 +28,16 @@ public:
     Footprint footprint() const;
     std::optional<std::string> load(const std::string& model) const;
     std::optional<std::string> unload(const std::string& model) const;
+    std::optional<std::string> save_slot(const std::string& model, int slot, const std::string& file) const;
+    std::optional<std::string> restore_slot(const std::string& model, int slot, const std::string& file) const;
+    std::optional<double> decodes(const std::string& model) const;
 
 private:
     std::vector<std::string> command() const;
     std::vector<std::string> environment() const;
     std::optional<std::string> post_model(const std::string& path, const std::string& model) const;
+    std::optional<std::string> post_slot(const std::string& model, int slot, const std::string& action,
+                                         const std::string& file) const;
     std::optional<bool> busy_metrics(const std::string& model) const;
 
     Config cfg_;

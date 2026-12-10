@@ -80,6 +80,9 @@ Config load_config(const std::string& path) {
         else if (key == "batch") c.batch = to_int(val, n);
         else if (key == "nice") c.nice = to_int(val, n);
         else if (key == "stop_timeout") c.stop_timeout = to_int(val, n);
+        else if (key == "slot_cache") c.slot_cache = expand(val);
+        else if (key == "slot_save_idle") c.slot_save_idle = to_int(val, n);
+        else if (key == "idle_unload") c.idle_unload = to_int(val, n);
         else if (key == "log") c.log = expand(val);
         else if (key == "env") {
             auto e = val.find('=');

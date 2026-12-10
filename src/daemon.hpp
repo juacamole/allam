@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -30,7 +31,11 @@ private:
     nlohmann::json status();
     nlohmann::json memory(bool all);
     std::optional<std::string> check_fit(int ubatch);
+    void cache();
+    bool save_slots(const std::string& model);
+    void restore_slots(const std::string& model);
 
+    Config cfg_;
     std::string socket_;
     Server server_;
 
@@ -53,6 +58,13 @@ private:
     };
     std::map<std::string, Measured> measured_;
     uint64_t generation_ = 0;
+
+    std::optional<std::string> resident_;
+    std::optional<double> decodes_;
+    std::atomic<bool> dirty_ {false};
+    std::chrono::steady_clock::time_point active_at_ {};
+    std::atomic<bool> restoring_ {false};
+    std::mutex slot_mu_;
 };
 
 }

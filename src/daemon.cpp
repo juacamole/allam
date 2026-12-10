@@ -7,6 +7,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <poll.h>
 #include <sstream>
@@ -126,10 +127,22 @@ json error(const std::string& msg) {
     return {{"ok", false}, {"error", msg}};
 }
 
+std::string slot_file(const std::string& model, int slot) {
+    return model + "." + std::to_string(slot) + ".bin";
+}
+
+std::optional<int> slot_of(const std::string& file, const std::string& model) {
+    auto prefix = model + ".";
+    if (file.size() <= prefix.size() + 4 || file.rfind(prefix, 0) != 0 || !file.ends_with(".bin")) return std::nullopt;
+    int slot = to_size(file.substr(prefix.size(), file.size() - prefix.size() - 4));
+    if (slot < 0) return std::nullopt;
+    return slot;
+}
+
 }
 
 Daemon::Daemon(Config cfg, std::string socket)
-    : socket_(std::move(socket)), server_(cfg), ubatch_(cfg.ubatch), batch_(cfg.batch) {}
+    : cfg_(cfg), socket_(std::move(socket)), server_(cfg), ubatch_(cfg.ubatch), batch_(cfg.batch) {}
 
 int Daemon::run() {
     install_signals();
@@ -211,6 +224,14 @@ json Daemon::handle(const std::string& line) {
         else if (cmd == "load") return error("usage: load <model>");
         if (!model) return error("no model loaded");
 
+        if (cmd == "unload" && !cfg_.slot_cache.empty()) {
+            bool busy;
+            {
+                std::lock_guard lock(mu_);
+                busy = busy_;
+            }
+            if (!busy) save_slots(*model);
+        }
         auto err = cmd == "load" ? server_.load(*model) : server_.unload(*model);
         if (err) return error(*err);
         {
@@ -347,7 +368,134 @@ void Daemon::start_server() {
     }
 }
 
+bool Daemon::save_slots(const std::string& model) {
+    namespace fs = std::filesystem;
+    if (restoring_) return false;
+    std::lock_guard lock(slot_mu_);
+    bool ok = true;
+    for (auto& s : server_.slots(model)) {
+        int id = s.value("id", 0);
+        auto file = slot_file(model, id);
+        auto part = file + ".part";
+        auto dir = fs::path(cfg_.slot_cache);
+        std::error_code ec;
+        if (s.value("tokens", 0L) == 0) {
+            fs::remove(dir / file, ec);
+            continue;
+        }
+        if (auto err = server_.save_slot(model, id, part)) {
+            std::cerr << "allam: save " << file << ": " << *err << "\n";
+            fs::remove(dir / part, ec);
+            ok = false;
+            continue;
+        }
+        fs::rename(dir / part, dir / file, ec);
+        if (ec) {
+            std::cerr << "allam: save " << file << ": " << ec.message() << "\n";
+            ok = false;
+            continue;
+        }
+        std::cerr << "allam: saved " << file << " (" << s.value("tokens", 0L) << " tokens)\n";
+    }
+    if (ok) dirty_ = false;
+    return ok;
+}
+
+void Daemon::restore_slots(const std::string& model) {
+    if (restoring_.exchange(true)) return;
+    std::thread([this, model] {
+        namespace fs = std::filesystem;
+        std::vector<std::pair<fs::path, int>> found;
+        std::error_code ec;
+        for (auto& entry : fs::directory_iterator(cfg_.slot_cache, ec)) {
+            if (auto slot = slot_of(entry.path().filename().string(), model)) found.emplace_back(entry.path(), *slot);
+        }
+        json live = json::array();
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(15);
+        while (!found.empty() && !quit && std::chrono::steady_clock::now() < deadline) {
+            live = server_.slots(model);
+            if (!live.empty()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        std::lock_guard lock(slot_mu_);
+        if (!found.empty()) live = server_.slots(model);
+        for (auto& [path, slot] : found) {
+            auto file = path.filename().string();
+            bool empty = false;
+            for (auto& s : live) {
+                if (s.value("id", -1) == slot) empty = !s.value("processing", true) && s.value("tokens", 1L) == 0;
+            }
+            if (!empty) {
+                if (live.empty()) continue;
+                std::cerr << "allam: dropped " << file << ", slot already in use\n";
+            } else if (auto err = server_.restore_slot(model, slot, file)) {
+                std::cerr << "allam: restore " << file << ": " << *err << "\n";
+                if (!server_.healthy()) continue;
+            } else {
+                std::cerr << "allam: restored " << file << "\n";
+            }
+            fs::remove(path, ec);
+        }
+        restoring_ = false;
+    }).detach();
+}
+
+void Daemon::cache() {
+    using std::chrono::seconds;
+    bool caching = !cfg_.slot_cache.empty();
+    if (!caching && cfg_.idle_unload == 0) return;
+
+    std::optional<std::string> model;
+    std::string state;
+    bool busy;
+    {
+        std::lock_guard lock(mu_);
+        model = model_;
+        state = model_state_;
+        busy = busy_;
+    }
+    auto now = std::chrono::steady_clock::now();
+
+    if (!model || state == "unloaded") {
+        resident_.reset();
+        decodes_.reset();
+        dirty_ = false;
+        return;
+    }
+    if (resident_ != model) {
+        resident_ = model;
+        decodes_.reset();
+        dirty_ = false;
+        active_at_ = now;
+        if (caching && state != "sleeping") restore_slots(*model);
+    }
+    if (state != "loaded") return;
+
+    if (auto d = server_.decodes(*model)) {
+        if (decodes_ && *d != *decodes_) busy = true;
+        decodes_ = d;
+    }
+    if (busy) {
+        dirty_ = true;
+        active_at_ = now;
+        return;
+    }
+    if (restoring_) return;
+
+    auto idle = now - active_at_;
+    if (cfg_.idle_unload > 0 && idle >= seconds(cfg_.idle_unload)) {
+        active_at_ = now;
+        if (caching && !save_slots(*model)) return;
+        if (auto err = server_.unload(*model)) std::cerr << "allam: idle unload " << *model << ": " << *err << "\n";
+        else resident_.reset();
+        return;
+    }
+    if (caching && dirty_ && idle >= seconds(cfg_.slot_save_idle) && !save_slots(*model)) active_at_ = now;
+}
+
 void Daemon::restart(std::pair<int, int> sizes, std::optional<std::string> model) {
+    if (model && !cfg_.slot_cache.empty()) save_slots(*model);
+    resident_.reset();
     while (!server_.stop()) std::cerr << "allam: llama-server still busy, waiting\n";
     server_.set_batch(sizes.first, sizes.second);
     start_server();
@@ -393,16 +541,20 @@ void Daemon::work() {
             }
         }
         if (sizes) restart(*sizes, model);
+        else cache();
 
         std::unique_lock lock(mu_);
         wake_.wait_for(lock, std::chrono::seconds(1), [this] { return quit || poke_; });
         poke_ = false;
     }
 
+    std::optional<std::string> last;
     {
         std::lock_guard lock(mu_);
         phase_ = "stopping";
+        if (model_state_ == "loaded" && !busy_) last = model_;
     }
+    if (last && !cfg_.slot_cache.empty()) save_slots(*last);
     while (!server_.stop()) std::cerr << "allam: llama-server still busy, waiting\n";
 }
 

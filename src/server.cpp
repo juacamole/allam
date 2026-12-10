@@ -23,11 +23,19 @@ using nlohmann::json;
 
 namespace {
 
-httplib::Client http(const Config& c) {
+httplib::Client http(const Config& c, int timeout = 5) {
     httplib::Client cli(c.host, c.port);
     cli.set_connection_timeout(1);
-    cli.set_read_timeout(5);
+    cli.set_read_timeout(timeout);
     return cli;
+}
+
+std::optional<std::string> failure(const httplib::Result& res) {
+    if (!res) return "llama-server unreachable";
+    if (res->status == 200) return std::nullopt;
+    auto body = nlohmann::json::parse(res->body, nullptr, false);
+    if (body.is_object() && body.contains("error")) return body["error"].value("message", res->body);
+    return res->body;
 }
 
 std::vector<pid_t> children(pid_t pid) {
@@ -100,6 +108,10 @@ std::vector<std::string> Server::command() const {
         "-ub", std::to_string(cfg_.ubatch),
         "-b", std::to_string(cfg_.batch),
     };
+    if (!cfg_.slot_cache.empty()) {
+        c.push_back("--slot-save-path");
+        c.push_back(cfg_.slot_cache);
+    }
     c.insert(c.end(), cfg_.args.begin(), cfg_.args.end());
     return c;
 }
@@ -118,6 +130,7 @@ std::vector<std::string> Server::environment() const {
 }
 
 void Server::start() {
+    if (!cfg_.slot_cache.empty()) std::filesystem::create_directories(cfg_.slot_cache);
     auto cmd = command();
     auto env = environment();
     auto argv = c_strings(cmd);
@@ -209,12 +222,22 @@ json Server::models() const {
 
 
 std::optional<std::string> Server::post_model(const std::string& path, const std::string& model) const {
-    auto res = http(cfg_).Post(path, json{{"model", model}}.dump(), "application/json");
-    if (!res) return "llama-server unreachable";
-    if (res->status == 200) return std::nullopt;
-    auto body = json::parse(res->body, nullptr, false);
-    if (body.is_object() && body.contains("error")) return body["error"].value("message", res->body);
-    return res->body;
+    return failure(http(cfg_).Post(path, json{{"model", model}}.dump(), "application/json"));
+}
+
+std::optional<std::string> Server::post_slot(const std::string& model, int slot, const std::string& action,
+                                             const std::string& file) const {
+    auto path = "/slots/" + std::to_string(slot) + "?action=" + action;
+    auto body = json{{"model", model}, {"filename", file}}.dump();
+    return failure(http(cfg_, 900).Post(path, body, "application/json"));
+}
+
+std::optional<std::string> Server::save_slot(const std::string& model, int slot, const std::string& file) const {
+    return post_slot(model, slot, "save", file);
+}
+
+std::optional<std::string> Server::restore_slot(const std::string& model, int slot, const std::string& file) const {
+    return post_slot(model, slot, "restore", file);
 }
 
 std::optional<std::string> Server::load(const std::string& model) const {
@@ -253,6 +276,13 @@ std::optional<bool> Server::busy_metrics(const std::string& model) const {
     return metric(res->body, "requests_processing") > 0 || metric(res->body, "requests_deferred") > 0;
 }
 
+std::optional<double> Server::decodes(const std::string& model) const {
+    httplib::Params params{{"model", model}, {"autoload", "false"}};
+    auto res = http(cfg_).Get("/metrics", params, httplib::Headers{});
+    if (!res || res->status != 200) return std::nullopt;
+    return metric(res->body, "n_decode_total");
+}
+
 json Server::slots(const std::string& model) const {
     httplib::Params params{{"model", model}, {"autoload", "false"}};
     auto res = http(cfg_).Get("/slots", params, httplib::Headers{});
@@ -262,9 +292,11 @@ json Server::slots(const std::string& model) const {
 
     json out = json::array();
     for (auto& s : body) {
-        long tokens = s.value("n_prompt_tokens", 0L);
+        long tokens = 0;
+        if (s.contains("n_prompt_tokens") && s["n_prompt_tokens"].is_number()) tokens = s["n_prompt_tokens"].get<long>();
         if (s.contains("next_token") && s["next_token"].is_array() && !s["next_token"].empty()) {
-            tokens += s["next_token"][0].value("n_decoded", 0L);
+            auto& next = s["next_token"][0];
+            if (next.contains("n_decoded") && next["n_decoded"].is_number()) tokens += next["n_decoded"].get<long>();
         }
         out.push_back({
             {"id", s.value("id", 0)},
